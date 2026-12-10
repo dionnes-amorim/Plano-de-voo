@@ -1,453 +1,1796 @@
 require('dotenv').config();
+
 const express = require('express');
 const path = require('path');
 const helmet = require('helmet');
+
 const app = express();
 const PORT = Number(process.env.PORT || 10000);
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+
+const TIME_ZONE = 'America/Sao_Paulo';
+
 const TON_POR_CONJ = 70;
-const GEMINI_MODELS = [
-  'gemini-2.5-pro',
-  'gemini-2.5-flash',
-  'gemini-flash-latest',
-  'gemini-2.0-flash',
-  'gemini-flash-lite-latest'
-];
+const HORAS_HISTORICO = 7;
+const HORIZONTE_PROJECAO = 3;
+const INTERVALO_AJUSTE = 50;
 
 const CONFIG_UNIDADES = {
-  'MANDU': { nome: 'Mandu', sigla: 'UIM', nominal: 917, tipo: 'MOENDA', min: 650, gatilho: 12 },
-  'CRUZ ALTA': { nome: 'Cruz Alta', sigla: 'UICA', nominal: 900, tipo: 'DIFUSOR DUPLO', difusores: 2, min: 600, gatilho: 12 },
-  'SAO JOSE': { nome: 'São José', sigla: 'UISJ', nominal: 750, tipo: 'MOENDA', min: 550, gatilho: 12 },
-  'VERTENTE': { nome: 'Vertente', sigla: 'UIV', nominal: 500, tipo: 'DIFUSOR', min: 400, gatilho: 4 },
-  'TANABI': { nome: 'Tanabi', sigla: 'UIT', nominal: 710, tipo: 'MOENDA', min: 300, gatilho: 12 }
+  'MANDU': {
+    nome: 'Mandu',
+    sigla: 'UIM',
+    nominal: 917,
+    tipo: 'MOENDA',
+    min: 650,
+    gatilho: 12
+  },
+
+  'CRUZ ALTA': {
+    nome: 'Cruz Alta',
+    sigla: 'UICA',
+    nominal: 900,
+    tipo: 'DIFUSOR DUPLO',
+    difusores: 2,
+    min: 600,
+    gatilho: 12
+  },
+
+  'SAO JOSE': {
+    nome: 'São José',
+    sigla: 'UISJ',
+    nominal: 750,
+    tipo: 'MOENDA',
+    min: 550,
+    gatilho: 12
+  },
+
+  'VERTENTE': {
+    nome: 'Vertente',
+    sigla: 'UIV',
+    nominal: 500,
+    tipo: 'DIFUSOR',
+    min: 400,
+    gatilho: 4
+  },
+
+  'TANABI': {
+    nome: 'Tanabi',
+    sigla: 'UIT',
+    nominal: 710,
+    tipo: 'MOENDA',
+    min: 300,
+    gatilho: 12
+  }
 };
 
-app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: '10mb' }));
+
+// ======================================================
+// CONFIGURAÇÃO DO SERVIDOR
+// ======================================================
+
+app.use(helmet({
+  contentSecurityPolicy: false
+}));
+
+app.use(express.json({
+  limit: '10mb'
+}));
+
 app.use(express.static(__dirname));
 
-function textoSeguro(v,l=15000){ return String(v||'').trim().slice(0,l); }
-function normalizarTexto(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().trim(); }
-function horaNumero(h){ const m=String(h||'').match(/\d{1,2}/); if(!m) return null; const n=Number(m[0]); return n>=0&&n<=23?n:null; }
-function horaFmt(h){ const n=horaNumero(h); return n==null?'--':`${String(n).padStart(2,'0')}:00`; }
-function horaRelativa(h,ha){ let d=(h-ha+24)%24; if(d>12) d-=24; return d; }
-function numeroBR(v){ 
-  if(v==null||v==='') return null; 
-  let t=String(v).trim().replace(/[^\d.,-]/g,''); 
-  if(!t) return null; 
-  if(t.includes('.')&&t.includes(',')) t=t.replace(/\./g,'').replace(',','.'); 
-  else if(t.includes(',')) t=t.replace(/\./g,'').replace(',','.'); 
-  else if(/^\d{1,3}(\.\d{3})+$/.test(t)) t=t.replace(/\./g,''); // 1.000 = 1000
-  else if(/\.\d{3}$/.test(t)) {
-    const p=t.split('.');
-    if(p[p.length-1].length===3) t=t.replace(/\./g,'');
-  }
-  const n=Number(t); 
-  return Number.isFinite(n)?n:null; 
-}
-
-function identificarUnidade(texto){
-  const n=normalizarTexto(texto);
-  for(const k of Object.keys(CONFIG_UNIDADES)){ if(n.includes(k)) return {chave:k,...CONFIG_UNIDADES[k]}; }
-  if(n.includes('UIM')) return {chave:'MANDU',...CONFIG_UNIDADES['MANDU']};
-  if(n.includes('UICA')) return {chave:'CRUZ ALTA',...CONFIG_UNIDADES['CRUZ ALTA']};
-  if(n.includes('UISJ')) return {chave:'SAO JOSE',...CONFIG_UNIDADES['SAO JOSE']};
-  if(n.includes('UIV')||n.includes('VERTENTE')) return {chave:'VERTENTE',...CONFIG_UNIDADES['VERTENTE']};
-  if(n.includes('UIT')||n.includes('TANABI')) return {chave:'TANABI',...CONFIG_UNIDADES['TANABI']};
-  return {chave:'TANABI',...CONFIG_UNIDADES['TANABI']};
-}
-
-function normalizarPotencial(lista, nominal){
-  return (lista||[]).map(i=>{
-    const hora=horaNumero(i.hora?? i.horaNumero);
-    const pot=numeroBR(i.potencial??i.entrada)?? Number(i.potencial??i.entrada);
-    const moag=numeroBR(i.moagem??i.saida)?? Number(i.moagem??i.saida);
-    if(hora==null||!Number.isFinite(pot)) return null;
-    return {hora, potencial:pot, moagem: Number.isFinite(moag)?moag:nominal};
-  }).filter(Boolean).sort((a,b)=>a.hora-b.hora);
-}
-
-function calcularCenario(dados, unidade){
-  const potencial=normalizarPotencial(dados.potencial, unidade.nominal);
-  const est=dados.estoque||{};
-  const atual=Number(est.atual)||0;
-  const h1=Number(est.h1||atual); const h2=Number(est.h2||h1); const h3=Number(est.h3||h2);
-  const moagemAtual = numeroBR(dados.moagemAtual)?? 0;
-  const potFut = dados.potencialFuturo || {};
-  const potF1 = numeroBR(potFut.h1); const potF2 = numeroBR(potFut.h2); const potF3 = numeroBR(potFut.h3);
-  const temFuturo = potF1!=null || potF2!=null || potF3!=null;
-  const usinaParada = moagemAtual === 0;
-  let horaAtual=horaNumero(dados.horaAtual); if(horaAtual==null) horaAtual=new Date().getHours();
-
-  // CORRECAO PRINCIPAL: usa ultimas linhas coladas, nao relogio do PC
-  const historicoReal = potencial.slice(-5);
-  const historico3h = potencial.slice(-3);
-
-  const comRel=potencial.map(r=>({...r, relativo:horaRelativa(r.hora, horaAtual)}));
-  const futuroBase=comRel.filter(r=>r.relativo!=null&&r.relativo>=0).sort((a,b)=>a.relativo-b.relativo).slice(0,14);
-  
-  let futuro=[];
-  if(temFuturo){
-    const baseHora=horaAtual;
-    if(potF1!=null) futuro.push({hora:(baseHora+1)%24, potencial:potF1, moagem:usinaParada?0:moagemAtual});
-    if(potF2!=null) futuro.push({hora:(baseHora+2)%24, potencial:potF2, moagem:usinaParada?0:moagemAtual});
-    if(potF3!=null) futuro.push({hora:(baseHora+3)%24, potencial:potF3, moagem:usinaParada?0:moagemAtual});
-    futuro=futuro.concat(futuroBase.filter(r=>!futuro.some(f=>f.hora===r.hora)).slice(0,10));
-  } else { futuro=futuroBase.map(r=>({...r, moagem:usinaParada?0:moagemAtual})); }
-  
-  let estoqueProj=atual, menorEstoque=atual, horaMenor=horaAtual, primeiraHoraRisco=null, horaVoltaIdeal=null, estoqueNaVolta=0;
-  const projecao=[];
-  for(const row of futuro){
-    const saldo=usinaParada? row.potencial : (row.potencial-row.moagem);
-    estoqueProj+=saldo/TON_POR_CONJ;
-    const estoqueSeguro = Math.max(0, estoqueProj);
-    projecao.push({hora:row.hora, horaFormatada:horaFmt(row.hora), potencial:row.potencial, moagem:row.moagem, saldoToneladas:saldo, estoqueProjetado:estoqueSeguro});
-    if(estoqueSeguro<menorEstoque){ menorEstoque=estoqueSeguro; horaMenor=row.hora; }
-    if(!usinaParada && primeiraHoraRisco==null && estoqueSeguro < unidade.gatilho) primeiraHoraRisco=row.hora;
-    if(usinaParada && horaVoltaIdeal==null){ const meta=unidade.gatilho+10; if(estoqueSeguro>=meta){ horaVoltaIdeal=row.hora; estoqueNaVolta=estoqueSeguro; } }
-  }
-  const mediaHistPot=historico3h.length?historico3h.reduce((t,r)=>t+r.potencial,0)/historico3h.length:0;
-  const mediaHistMoag=historico3h.length?historico3h.reduce((t,r)=>t+r.moagem,0)/historico3h.length:moagemAtual;
-  const mediasFut=[potF1,potF2,potF3].filter(v=>v!=null);
-  const mediaFuturoPot=mediasFut.length? mediasFut.reduce((a,b)=>a+b,0)/mediasFut.length : 0;
-  const saldoFuturo=usinaParada? mediaFuturoPot : (mediaFuturoPot-moagemAtual);
-  return {usinaParada, unidade, horaAtual, moagemAtual, potencialFuturo:{h1:potF1,h2:potF2,h3:potF3, media:mediaFuturoPot, temFuturo, saldoFuturo}, estoque:{h3,h2,h1,atual, variacao:atual-h3}, medias:{historicoPotencial:mediaHistPot, historicoMoagem:mediaHistMoag}, historico:historicoReal, projecaoEstoque:projecao, risco:{menorEstoque, horaMenorEstoque:horaMenor, primeiraHoraRisco}, retorno:{horaVoltaIdeal, estoqueNaVolta, metaRetorno:unidade.gatilho+10}};
-}
-
-function extrairTextoGemini(data){ const partes=data?.candidates?.[0]?.content?.parts||[]; return partes.filter(p=>p&&typeof p.text==='string'&&p.thought!==true).map(p=>p.text).join('\n').trim(); }
-
-async function chamarIA(prompt){
-  if(!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY não configurada');
-  let ultimoErro='';
-  for(const modelo of GEMINI_MODELS){
-    try{
-      const url=`https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent?key=${GEMINI_API_KEY}`;
-      const resp=await fetch(url,{
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({
-          contents:[{parts:[{text:prompt}]}],
-          generationConfig:{
-            temperature: 0.28,
-            topP: 0.9,
-            topK: 40,
-            maxOutputTokens: 3500
-          }
-        }),
-        signal:AbortSignal.timeout(60000)
-      });
-      const raw=await resp.text();
-      const data=JSON.parse(raw);
-      if(!resp.ok){ ultimoErro=data?.error?.message||raw.slice(0,800); continue; }
-      const texto=extrairTextoGemini(data);
-      if(!texto || texto.length < 900){ ultimoErro='Texto muito simples/curto, tentando próximo modelo'; continue; }
-      return {texto:texto.replace(/```/g,'').trim(), modelo};
-    }catch(e){ ultimoErro=e.message; continue; }
-  }
-  throw new Error('Falha IA: '+ultimoErro);
-}
-
-const EXEMPLOS_TODOS = `
-COLEÇÃO COMPLETA DE COMUNICADOS REAIS PARA COPIAR O PADRÃO EXATAMENTE - MESMO PADRÃO DE ESCRITA:
-
-EXEMPLO 1 - Comunicado UIT:
-De momento, a moagem da unidade está formalizada em 710 t/h, com um pátio contabilizando 14 conjuntos carregados. Entretanto, a média de entrada das últimas 3 horas está em apenas 664 t/h.
-O principal motivo da baixa entrega é a indisponibilidade mecânica das colhedoras próprias, que apresentou média de 16% entre 10:00 e 16:00, impactando diretamente a produtividade das frentes.
-Além da indisponibilidade, ao decorrer do dia ocorreram as mudanças das frentes 325 e 330. De momento, a F329 está em processo de mudança, todas sendo frentes próprias. Já as F312 e F400 apresentam déficit de entrega devido à manutenção das colhedoras, sendo que, durante o dia, a F400 também permaneceu paralisada por um período devido à chuva na área.
-Com a mudança da F329, o potencial atual das frentes está abaixo de 660 t/h. Conforme demonstrado no gráfico acima, há risco de redução da moagem nas próximas horas, visto que temos um déficit de aproximadamente 200 toneladas de entrega em relação à moagem prevista para as próximas duas horas.
-Seguimos acompanhando o cenário hora a hora e, em conjunto com a supervisão da unidade, iremos realizar os ajustes necessários conforme a evolução da operação.
-
-EXEMPLO 2 - Comunicado UIM:
-No momento, a moagem da unidade está reduzida para 850 t/h, devido à indisponibilidade de colhedoras e transbordos próprios, além da baixa entrega das F511 e F514. O pátio está contabilizando 12 conjuntos carregados.
-O principal ponto de atenção da unidade é a indisponibilidade mecânica dos equipamentos próprios, que apresentou média de 18% entre 16:00 e 18:00, com pico de 32% nas colhedoras próprias entre 19:00 e 20:00.
-Além das manutenções próprias, a F514 está com déficit de 200 toneladas em relação à cota projetada para a moagem, enquanto a F511 apresenta déficit de 152 toneladas.
-Conforme apresentado no gráfico acima, o pátio tende a apresentar uma queda brusca caso mantenhamos a moagem em 850 t/h. Dessa forma, o ideal neste momento é ajustarmos a moagem para 750 t/h, considerando que a média de saída de campo das últimas duas horas está em apenas 661 t/h, o que deve resultar em uma chegada de cana mais baixa nas próximas duas horas.
-Conforme o cenário de manutenção de colhedoras entrar em linha, devido ao ciclo alto, podemos analisar um aumento da moagem após às 03:00.
-Seguimos acompanhando o cenário hora a hora e, caso a indisponibilidade das colhedoras permaneça elevada, poderá ser necessária uma nova redução da moagem para a rotação mínima da unidade.
-
-EXEMPLO 3 - Comunicado UICA:
-A moagem da unidade está liberada para 900 t/h. Entretanto, o pátio, que contabilizava 22 conjuntos às 20:00, está com 18 conjuntos neste momento e tende a cair mais nas próximas horas.
-O principal motivo para a queda do estoque é a indisponibilidade mecânica de colhedoras próprias, que atingiu média de 21,6% entre 19:00 e 21:00, com 03 máquinas de duas linhas em manutenção.
-Além da indisponibilidade de colhedoras, a F74 está em processo de mudança, enquanto a F78 está finalizando a área para realizar a mudança, impactando ainda mais o potencial de entrega da unidade.
-No momento, o potencial de entrega está em aproximadamente 800 t/h, com uma chegada prevista de 750 toneladas até às 22:00. Caso essa chegada se confirme, o pátio poderá chegar a aproximadamente 14 conjuntos carregados.
-Diante desses pontos, caso a indisponibilidade permaneça elevada, existe risco de redução da moagem entre 22:30 e 23:30, próximo à troca de turno.
-Seguimos acompanhando o cenário da unidade junto a supervisão da unidade e reforçando o alinhamento com a indústria, buscando manter a moagem o mais próximo possível das 900 t/h.
-
-EXEMPLO 4 - Comunicado UISJ:
-No momento, estamos com 18 conjuntos carregados e 5 frentes em operação, com potencial de entrega de aproximadamente 400 t/h.
-A Frente 03 está finalizando a mudança para a área de reforma. As demais frentes encontram-se paralisadas devido à chuva/solo úmido, com nova avaliação das áreas prevista para ocorrer após as 10h00.
-Com a liberação da Frente 03, estimamos uma melhoria no potencial de entrega, atingindo entre 450 a 480 t/h a partir das 06h30, conforme demonstrado no gráfico acima.
-Em alinhamento com o Supervisor Gilberto e a Cotur, foi definido o início da moagem com a mínima de 500 t para ás 06:00
-
-EXEMPLO 5 - Comunicado VER:
-Em análise das condições das frentes de colheita e considerando a disponibilidade da indústria, temos a previsão de liberação da moagem na VER em aproximadamente 350 t/h por volta das 09h00.
-A partir das 09h00, com a liberação da frente 247, a capacidade de produção agrícola deverá se elevar para aproximadamente 450 t/h.
-Considerando que a indústria necessita de cerca de 3 horas para estabelecer as condições necessárias para retomada da moagem, já estamos em contato para antecipar os preparativos e garantir o melhor sincronismo entre a disponibilidade agrícola e industrial.
-No gráfico acima demonstramos como esse alinhamento se desenha ao longo das próximas horas, considerando as previsões de produção, estoque e ritmo de moagem.
-
-EXEMPLO 6 - Comunicado UIM:
-No momento, a moagem da UIM está liberada para nominal, porém a média das últimas 3 horas está em 999 t/h. Diante disso, foi realizado um ajuste para manter a moagem dentro da capacidade nominal da planta.
-Atualmente, está sendo realizada mudança parcial das frentes 501, 505, 506 e 542. A mudança da F506 está próxima e, posteriormente, após à troca de turno, será realizada mudança também da F503.
-Com base nos pontos citados acima, estamos reforçando junto à indústria a necessidade de manter a moagem o mais próximo possível da nominal, evitando uma redução ainda maior, visto que a partir das 19:00 a tendência é de queda na entrega.
-Como pode ser observado no gráfico acima, o pátio contabiliza no momento 11 conjuntos carregados, com tendência de nova redução nas próximas horas, gerando risco iminente de redução de moagem até as 21:00.
-Estamos em contato com a supervisão da unidade para garantir a entrega das demais frentes, buscando manter a moagem nominal, mesmo operando com o pátio em nível baixo.
-Outro fator crítico para a quebra de ciclo será a troca de turno do transporte, prevista uma para às 18:00 e 21:00 de hoje, e outra 06:00 do dia 10/05. Caso ocorram atrasos nesse processo, a moagem corre grande risco de sofrer novas reduções.
-
-EXEMPLO 7 - Comunicado UIM:
-De momento, a moagem da unidade está formalizada em 900 t/h, com um pátio contabilizando 15 conjuntos carregados. Entretanto, a média de entrada das últimas 3 horas está em apenas 785 t/h.
-O principal motivo da baixa entrega está relacionado à indisponibilidade mecânica de transbordos próprios, que apresentou média de 14% entre 12:00 e 15:00, além de 2 colhedoras em manutenção preventiva. Também tivemos impacto da chuva isolada na F502 e F503.
-Além da indisponibilidade, a frente F506 está em processo de mudança para área de reforma, enquanto a F501 apresenta déficit de 180 toneladas em relação à cota projetada devido ao solo úmido.
-Conforme apresentado no gráfico acima, mantendo a moagem em 900 t/h o pátio tende a cair para aproximadamente 11 conjuntos até às 23:00. Dessa forma, o ideal seria ajustar a moagem para 800 t/h entre 22:00 e 01:00.
-Conforme as frentes entrarem em ciclo e a manutenção dos transbordos entrar em linha após 01:30, poderemos avaliar o retorno para nominal de 917 t/h.
-Seguimos acompanhando hora a hora junto à supervisão da unidade.
-
-EXEMPLO 8 - Comunicado UICA:
-No momento, a moagem da unidade está reduzida para 850 t/h, devido à baixa entrega das frentes F73 e F76 e à indisponibilidade de caminhões. O pátio está contabilizando 13 conjuntos carregados.
-O principal ponto de atenção é a frente F76, que está com baixo rendimento devido à alta impureza vegetal e solo úmido, além da F73 que está em processo de mudança parcial.
-A indisponibilidade mecânica de colhedoras atingiu 18,5% entre 13:00 e 16:00, com 2 máquinas paradas em manutenção. Somado a isso, temos 8 caminhões em tempo de troca de turno das 18:00.
-Conforme demonstrado no gráfico acima, com o potencial atual de 780 t/h vs moagem de 850 t/h, o pátio deve chegar a 10 conjuntos até às 21:00. Caso esse cenário se confirme, existe risco de nova redução para 750 t/h entre 21:30 e 22:30.
-Em alinhamento com a supervisão, a liberação da F74 está prevista para 19:30 com potencial adicional de 90 t/h, o que deve elevar o potencial total para 870 t/h e possibilitar o retorno para 900 t/h por volta das 00:00.
-
-EXEMPLO 9 - Comunicado UIT:
-De momento, a moagem da unidade está formalizada em 680 t/h, com um pátio contabilizando 22 conjuntos carregados. Entretanto, a média de entrada das últimas 3 horas está em 790 t/h, apresentando saldo positivo.
-O principal motivo do ganho de pátio está relacionado à liberação da frente 326 com alta produtividade e o reinício da frente 331 após mudança concluída às 10:00.
-Atualmente, todas as frentes próprias estão em operação com indisponibilidade baixa, de apenas 4% no período. O ciclo de transporte também está ajustado com 6 caminhões alocados acima do necessário.
-Conforme apresentado no gráfico acima, o cenário é favorável para aumento de moagem. Com pátio em 22 conjuntos e tendência de chegar a 26 conjuntos até às 16:00, podemos avaliar o aumento para nominal de 710 t/h a partir das 14:00 e posterior avaliação para 750 t/h após 17:00, caso a entrega se mantenha acima de 800 t/h.
-Seguimos acompanhando e reforçando o alinhamento com a indústria para garantir o melhor aproveitamento do potencial agrícola.
-
-EXEMPLO 10 - Comunicado UISJ:
-No momento, estamos com 9 conjuntos carregados e 4 frentes em operação, com potencial de entrega de aproximadamente 380 t/h. A moagem está formalizada em 550 t/h mínima.
-O principal motivo para o baixo potencial é a paralisação das frentes F12 e F15 devido à chuva nas áreas, com avaliação de solo prevista somente após as 14h00. Além disso, a F10 está finalizando a mudança para área de reforma.
-A frente F08, que é a única em cana de alta produtividade, está apresentando 25% de impureza devido ao acamamento da cana, reduzindo o rendimento das colhedoras.
-Conforme demonstrado no gráfico acima, mantendo a moagem em 550 t/h com entrada de 380 t/h, o pátio tende a zerar até às 18:00. Dessa forma, existe risco iminente de parada da unidade entre 18:00 e 19:00, coincidindo com a troca de turno do transporte.
-Em alinhamento com o Supervisor Gilberto, foi definido que após avaliação, e caso validação do trajeto e colheita, a liberação da F12 ocorrerá às 15:00 com potencial de 120 t/h, elevando o total para 500 t/h e permitindo a retomada com 500 t/h mínima por volta das 16:00.
-
-EXEMPLO 11 - Comunicado VER:
-Em análise das condições atuais, a moagem da unidade está formalizada em 420 t/h, com pátio contabilizando 6 conjuntos carregados. A média de entrada das últimas 3 horas está em 385 t/h.
-O principal ponto de atenção é a frente 251, que está finalizando a área e deve entrar em processo de mudança às 16:00, reduzindo o potencial em aproximadamente 150 t/h. A frente 247 está com baixa produtividade devido à cana de segundo corte com alta palha.
-Conforme apresentado no gráfico acima, caso ocorra a mudança da F251 sem a liberação imediata da F253, o potencial deve cair para 320 t/h, gerando déficit de 100 t/h em relação à moagem atual. Com isso, o pátio deve cair para 3 conjuntos até às 19:00, entrando na zona de risco da unidade.
-Diante disso, o ideal seria reduzir a moagem para 350 t/h a partir das 16:30 até 19:30, aguardando a liberação da frente 253 prevista para 19:00. Após a liberação, o potencial deve retomar para 450 t/h, possibilitando o aumento para 480 t/h nominal por volta das 20:30.
-Seguimos acompanhando junto à supervisão e à indústria.
-
-EXEMPLO 12 - Comunicado UIM:
-A moagem da unidade está liberada para 917 t/h nominal. Entretanto, o pátio que contabilizava 18 conjuntos às 08:00 está atualmente com 12 conjuntos e tendência de queda brusca.
-O principal motivo é a troca de turno do transporte prevista para 07:00 e 19:00. Conforme histórico, das 08:30 às 10:00 temos queda de aproximadamente 30% na chegada de cana devido à quebra de ciclo dos caminhões.
-Somado a isso, a frente F542 está em mudança total e a F505 em mudança parcial, reduzindo o potencial em 220 t/h no período da manhã.
-Conforme gráfico acima, o pátio deve atingir 8 conjuntos até às 11:00. Dessa forma, existe risco de redução da moagem para 800 t/h entre 11:00 e 12:00. Conforme o transporte entrar em ciclo após 11:30 e a liberação da F542 prevista para 12:00, o potencial deve voltar para 880 t/h, permitindo o retorno para moagem nominal de 917 t/h por volta das 13:00.
-Reforçando alinhamento com CTT para agilizar o alinhamento do ciclo.
-
-EXEMPLO 13 - Comunicado UICA:
-De momento, a moagem da unidade está formalizada em 750 t/h, com pátio contabilizando 21 conjuntos carregados. Média de entrada das últimas 3 horas em 920 t/h, com saldo positivo de 170 t/h.
-O cenário de ganho de pátio é devido à normalização do ciclo das frentes F71 e F72 após mudança concluída no período da manhã e à baixa indisponibilidade, que está em apenas 3% entre 10:00 e 15:00.
-Atualmente temos 4 frentes em cana de alta produtividade com peso estimado acima de 90 toneladas por carga, o que aumenta o potencial de entrega para 920 t/h vs cota de 900 t/h.
-Conforme demonstrado no gráfico acima, o pátio tende a chegar a 26 conjuntos até às 18:00 caso mantenhamos 750 t/h. Diante disso, temos condição favorável para aumento de moagem para 850 t/h a partir das 16:00 e retorno para nominal de 900 t/h entre 18:00 e 19:00, antes da troca de turno.
-Seguimos acompanhando e já alinhado com a indústria para o aumento gradativo.
-
-EXEMPLO 14 - Comunicado UIT:
-No momento, a moagem da unidade está parada, com pátio contabilizando 5 conjuntos carregados. Moagem parada desde às 04:30 devido à falta de cana por chuva em todas as frentes.
-O principal motivo da paralisação é o solo úmido. Somente a frente F330 está com condição parcial de colheita, mas com produtividade baixa de 45 t/h.
-Em alinhamento com o Supervisor da unidade, a avaliação de solo está prevista para 08:00. Caso o solo apresente condição, a liberação das frentes F322 e F324 ocorrerá a partir das 09:00, elevando o potencial para 350 t/h.
-Conforme gráfico acima, considerando o potencial de 350 t/h a partir das 09:00, o pátio deve atingir 10 conjuntos até às 10:30. Dessa forma, a melhor janela para retomada da moagem seria às 10:30 com moagem mínima de 400 t/h, evoluindo para 600 t/h por volta das 13:00 quando o pátio atingir 16 conjuntos, e posterior retorno para nominal de 710 t/h após 15:00.
-Já estamos em contato com a indústria para os preparativos de retomada, que necessita de 2 horas para estabelecer as condições.
-
-EXEMPLO 15 - Comunicado UISJ:
-No momento, a moagem da unidade está formalizada em 700 t/h, com pátio contabilizando 7 conjuntos carregados. Média de entrada das últimas 3 horas em 580 t/h, abaixo da moagem atual.
-O principal ponto de atenção é a frente F14 que está com quebra de colhedora desde às 12:00, com previsão de retorno às 16:00. Além disso, a frente F09 está em processo de mudança e a F11 com baixa produtividade por cana bisada.
-A indisponibilidade de transbordos está em 15% entre 13:00 e 15:00, impactando o ciclo de colheita e gerando 6 caminhões em atraso no malhador.
-Conforme apresentado no gráfico acima, com déficit de 120 t/h entre entrada e saída, o pátio deve cair para 4 conjuntos até às 17:30, atingindo a zona de risco no estoque da unidade. Caso esse cenário se mantenha, existe risco de redução para 550 t/h mínima entre 17:30 e 18:30.
-Conforme a manutenção da colhedora da F14 entrar em linha e a liberação da F09 prevista para 17:00, o potencial deve retomar para 680 t/h, possibilitando o retorno para 700 t/h por volta das 19:00.
-Seguimos acompanhando hora a hora.
-
-EXEMPLO 16 - Comunicado VER:
-A unidade se encontra com a moagem parada no momento, pátio contabilizando 2 conjuntos carregados. Moagem parada desde às 02:00 por falta de cana e manutenção programada na indústria.
-Atualmente temos apenas 2 frentes disponíveis, 245 e 246, ambas em processo de mudança. A liberação da frente 247, que é a principal frente com 60% do potencial da unidade, está prevista para 07:30 com potencial de 280 t/h. Já a frente 248 tem liberação prevista para 09:00 com mais 150 t/h.
-Considerando que a indústria informou que necessita de 3 horas para retomada após liberação agrícola, e que o pátio atual é de apenas 2 conjuntos.
-Conforme gráfico acima, com entrada de 280 t/h a partir das 07:30, o pátio deve chegar a 6 conjuntos até às 09:30 e a 10 conjuntos até às 11:30 com a entrada da F248. Dessa forma, a melhor janela para retomada seria às 09:30 com 350 t/h mínima e evolução para nominal de 500 t/h por volta das 12:00 quando o pátio estabilizar acima de 12 conjuntos.
-Alinhamento já realizado com CTT e indústria para sincronismo.
-
-EXEMPLO 17 - Comunicado UIM:
-No momento, a moagem da unidade está reduzida para 850 t/h, devido à indisponibilidade de colhedoras e transbordos próprios, além da baixa entrega das F511 e F514. O pátio está contabilizando 12 conjuntos carregados.
-O principal ponto de atenção da unidade é a indisponibilidade mecânica dos equipamentos próprios, que apresentou média de 18% entre 16:00 e 18:00, com pico de 32% nas colhedoras próprias entre 19:00 e 20:00.
-Além das manutenções próprias, a F514 está com déficit de 200 toneladas em relação à cota projetada para a moagem, enquanto a F511 apresenta déficit de 152 toneladas.
-Conforme apresentado no gráfico acima, o pátio tende a apresentar uma queda brusca caso mantenhamos a moagem em 850 t/h. Dessa forma, o ideal neste momento é ajustarmos a moagem para 750 t/h, considerando que a média de saída de campo das últimas duas horas está em apenas 661 t/h, o que deve resultar em uma chegada de cana mais baixa nas próximas duas horas.
-Conforme o cenário de manutenção de colhedoras entrar em linha, devido ao ciclo alto, podemos analisar um aumento da moagem após às 03:00.
-Seguimos acompanhando o cenário hora a hora e, caso a indisponibilidade das colhedoras permaneça elevada, poderá ser necessária uma nova redução da moagem para a rotação mínima da unidade.
-
-EXEMPLO 18 - Comunicado UIM
-Em análises realizadas, a moagem da unidade está liberada para 917 t/h. Entretanto, a média de entrada das últimas 3 horas está em 780 t/h, enquanto o pátio, que contabilizava 22 conjuntos carregados às 13:00, está atualmente com 10 conjuntos.
-O principal motivo da baixa entrega está relacionado à indisponibilidade mecânica das colhedoras próprias, que apresentou média de 27% entre 11:00 e 16:00, além das manutenções de transbordos, que registraram 12% no mesmo período. Também estamos sentindo o reflexo das mudanças das frentes 511 e 506.
-Conforme apresentado no gráfico acima, o cenário ideal neste momento seria ajustar a moagem para 750 t/h, visto que temos 10 caminhões em atraso no malhador e nenhuma frente com carga pronta.
-Conforme houver melhora nas indisponibilidades e o ciclo das frentes forem alinhados, poderemos avaliar um possível aumento para 800 t/h entre 19:00 e 20:00.
-Seguiremos acompanhando o cenário hora a hora, buscando aproveitar o máximo potencial de entrega da unidade.
-
-EXEMPLO 19 - Comunicado UIM:
-De momento, a moagem da unidade está formalizada em 850 t/h, com um pátio contabilizando 9 conjuntos carregados. Entretanto, a média de entrada das últimas 3 horas está em apenas 620 t/h.
-O principal motivo da baixa entrega é a indisponibilidade mecânica de colhedoras próprias, que apresentou média de 22% entre 09:00 e 13:00, com 3 máquinas paradas por quebra de faquinha. Além disso, a F508 está em processo de mudança total desde às 11:00.
-Além das manutenções, a frente F511 está com déficit de 210 toneladas em relação à cota devido à cana deitada e com alta impureza, reduzindo o rendimento das colhedoras de 85 t/h para 52 t/h.
-Conforme apresentado no gráfico acima, mantendo a moagem em 850 t/h o pátio tende a zerar até às 16:30. Dessa forma, o ideal neste momento é ajustarmos a moagem para 700 t/h a partir das 14:00 até 17:00, aguardando o retorno das colhedoras.
-Conforme o cenário de manutenção entrar em linha e a liberação da F508 prevista para 16:30 com potencial de 140 t/h, poderemos avaliar um aumento para 800 t/h por volta das 18:00.
-
-EXEMPLO 20 - Comunicado UICA:
-A moagem da unidade está liberada para 900 t/h, porém o pátio que contabilizava 20 conjuntos às 14:00 está atualmente com 13 conjuntos e tendência de queda.
-O principal ponto de atenção é a frente F79, que entrou em mudança, e a frente F77 que está paralisada por falta de caminhão no campo. Temos 12 caminhões no pátio aguardando carretas, o que está gerando cargas prontas nas frentes.
-A indisponibilidade de transbordos está em 19% entre 14:00 e 16:30, impactando diretamente o ciclo da F79 e F77. O peso médio estimado caiu de 88 toneladas para 62 toneladas por carga.
-Conforme gráfico acima, com potencial atual de 720 t/h vs moagem de 900 t/h, o pátio deve chegar a 9 conjuntos até às 18:30, próximo à troca de turno das 19:00. Existe risco de redução para 750 t/h entre 18:30 e 20:00.
-Em alinhamento com a supervisão, a liberação da F79 está prevista para 18:00, com potencial adicional de 110 t/h, elevando o total para 830 t/h e permitindo manter a moagem em 800 t/h até 22:00 e retorno para nominal após 23:00 quando o ciclo normalizar.
-
-EXEMPLO 21 - Comunicado UIT:
-No momento, a moagem da unidade está formalizada em 710 t/h nominal, com pátio contabilizando 17 conjuntos carregados. Média de entrada das últimas 3 horas em 695 t/h, praticamente equilibrada com a moagem.
-O cenário de equilíbrio é devido à frente F333 que já entrou em ciclo 12:00 após mudança concluída, compensando a queda de rendimento da F320 que está em cana de baixa colheitabilidade. A indisponibilidade geral está baixa, em 6% no turno.
-Conforme apresentado no gráfico acima, mantendo o equilíbrio entre entrada de 695 t/h e a moagem de 710 t/h, o pátio deve se manter entre 15 e 17 conjuntos até às 20:00, sem risco de redução.
-Entretanto, temos como ponto de atenção a troca de turno do transporte das 19:00, que historicamente reduz a chegada em 18% entre 20:00 e 21:00. Caso essa queda se confirme, o pátio poderá chegar a 12 conjuntos por volta das 21:30.
-Diante disso, recomendamos manter a moagem em 710 t/h e reforçar o alinhamento com o CTT para garantir o retorno rápido dos caminhões após a troca de turno, buscando manter a moagem nominal durante toda a noite.
-
-EXEMPLO 22 - Comunicado UISJ:
-De momento, a moagem da unidade está formalizada em 650 t/h, com pátio contabilizando 14 conjuntos carregados. Média de entrada das últimas 3 horas em 710 t/h, com saldo positivo de 60 t/h.
-O principal motivo do ganho de pátio é a liberação da frente F16, com cana de alta produtividade de 110 t/ha e potencial de 180 t/h adicional, além da F13 que retornou de manutenção às 11:00.
-Atualmente temos 6 frentes em operação, todas com peso médio acima de 75 toneladas e ciclo de caminhões ajustado com 2 caminhões extras alocados para cobrir a troca de turno das 18:00.
-Conforme gráfico acima, com entrada de 710 t/h vs moagem de 650 t/h, o pátio deve chegar a 18 conjuntos até às 17:00. Dessa forma, temos condição favorável para aumento de moagem para 700 t/h a partir das 16:00 e avaliação de 750 t/h nominal entre 19:00 e 20:00, antes da troca de turno.
-Seguimos acompanhando e alinhado com a indústria para aumento gradativo, garantindo que o pátio não ultrapasse 20 conjuntos para não perdermos oportunidade de moer mais.
-
-EXEMPLO 23 - Comunicado UIM:
-No momento, a moagem da unidade está reduzida para 750 t/h, devido à baixa entrega das frentes F504 e F509. O pátio está contabilizando 8 conjuntos carregados, abaixo da zona de risco no estoque da unidade.
-O principal ponto de atenção é a F504, que está com solo úmido devido à chuva de 22mm registrada entre 02:00 e 05:00, impossibilitando a operação das colhedoras. A F509 está em mudança para área de reforma e só deve liberar após 15:00.
-A indisponibilidade mecânica está em 24% entre 05:00 e 09:00, com pico de 35% nas colhedoras próprias entre 07:00 e 08:00, reflexo da operação em solo úmido que está gerando embuchamento na operação de colheita.
-Conforme demonstrado no gráfico acima, com potencial atual de apenas 580 t/h vs moagem de 750 t/h, o pátio deve chegar a 4 conjuntos até às 13:00. Caso a condição de solo não melhore, existe risco de parada da unidade entre 13:30 e 14:30.
-Em alinhamento com a supervisão agrícola, foi definido que a avaliação de solo ocorrerá às 12:00. Caso libere, a F504 deve retornar com potencial de 150 t/h a partir das 13:00, elevando o total para 730 t/h e permitindo manter a moagem em 700 t/h até 18:00. O retorno para nominal de 917 t/h só será possível após 20:00 quando todas as frentes estiverem com o ciclo de caminhões alinhado.
-Seguimos acompanhando hora a hora.
-
-EXEMPLO 22 - Comunicado UIM:
-De momento, a moagem da unidade está formalizada em 800 t/h, com um pátio contabilizando 11 conjuntos carregados. Entretanto, a média de entrada das últimas 3 horas está em apenas 745 t/h.
-O principal motivo da baixa entrega é o atraso no retorno de caminhões do pátio para o campo, com 14 caminhões parados no pátio entre 10:00 e 12:00 devido à lentidão no descarregamento. Isso gerou falta de caminhão nas frentes F501 e F502.
-Além do gargalo no pátio, a frente F542 está em processo de mudança parcial e a F506 com déficit de 130 toneladas devido à manutenção de 1 colhedora que está em troca de facas.
-Conforme apresentado no gráfico acima, mantendo a moagem em 800 t/h com entrada de 745 t/h, o pátio tende a cair para 8 conjuntos até às 15:00. Dessa forma, o ideal seria ajustar para 750 t/h entre 14:30 e 17:00.
-Conforme o giro de pátio normalizar e a liberação da F506 prevista para 16:00, o potencial deve retornar para 820 t/h, possibilitando o retorno para 850 t/h por volta das 18:00, antes da troca de turno das 19:00.
-
-EXEMPLO 24 - Comunicado UICA:
-No momento, a moagem da unidade está formalizada em 880 t/h, com pátio contabilizando 16 conjuntos carregados. Média de entrada das últimas 3 horas em 865 t/h, praticamente equilibrada.
-O ponto de atenção da unidade é a previsão de chuva na região da F75 entre 17:00 e 19:00. Atualmente todas as frentes estão em ciclo e com indisponibilidade baixa de 5% entre 12:00 e 15:00.
-A frente F78 que estava em mudança finalizou às 13:30 e já está alinhando seu ciclo com potencial de 145 t/h, compensando a queda de rendimento da F73 que entrou em finalização de área.
-Conforme gráfico acima, mantendo moagem em 880 t/h com entrada de 865 t/h, o pátio deve se manter estável entre 14 e 16 conjuntos até às 20:00. Caso a chuva prevista se confirme na F75, existe risco de perda de 120 t/h de potencial entre 18:00 e 21:00, podendo levar o pátio para 11 conjuntos.
-Dessa forma, recomendamos manter a moagem em 880 t/h e em caso de chuva, avaliar redução para 800 t/h entre 19:00 e 21:00, com retorno para 900 t/h nominal após 22:00 quando a frente F80 liberar, conforme já alinhado com a supervisão.
-
-EXEMPLO 25 - Comunicado UIT:
-De momento, a moagem da unidade está reduzida para 650 t/h, devido à baixa entrega das frentes F312 e F327. O pátio está contabilizando 10 conjuntos carregados.
-O principal motivo é a manutenção em 2 colhedoras da F312 que apresentaram quebra de elevador, com previsão de retorno somente às 15:30. A F327 está em cana bisada com alta palha, reduzindo o rendimento para 40 t/h.
-A indisponibilidade mecânica atingiu 19% entre 11:00 e 14:00, com pico de 28% entre 12:00 e 13:00.
-Conforme demonstrado no gráfico acima, com potencial atual de 580 t/h vs moagem de 650 t/h, o pátio deve chegar a 6 conjuntos até às 17:00. Existe risco de nova redução para 600 t/h mínima entre 17:00 e 18:00, coincidindo com a troca de turno.
-Conforme as colhedoras da F312 entrarem em linha e a liberação da frente F335 prevista para 17:00 com potencial de 130 t/h, o potencial total deve subir para 710 t/h, possibilitando o retorno para nominal de 710 t/h por volta das 18:30 e avaliação de 750 t/h após 20:00.
-
-EXEMPLO 26 - Comunicado VER:
-De momento, a moagem da unidade está formalizada em 380 t/h, com pátio contabilizando 8 conjuntos carregados. Média de entrada das últimas 3 horas em 420 t/h.
-O ganho de pátio está relacionado à frente 252 que está em cana de alta produtividade com média de 95 t por carga e à frente 249 que retornou de manutenção preventiva às 09:00 com potencial adicional de 80 t/h.
-Atualmente a indisponibilidade está em apenas 2% e temos 5 caminhões alocados, sendo que o necessário é de 4.
-Conforme gráfico acima, com entrada de 420 t/h vs moagem de 380 t/h, o pátio deve chegar a 12 conjuntos até às 16:00. Dessa forma, temos condição favorável para aumento de moagem para 450 t/h a partir das 14:30 e avaliação de 500 t/h nominal entre 17:00 e 18:00.
-Seguimos acompanhando junto à supervisão e indústria para garantir o aumento de moagem.
-
-EXEMPLO 27 - Comunicado UISJ:
-No momento, a moagem da unidade está formalizada em 600 t/h, com pátio contabilizando 12 conjuntos carregados. Média de entrada das últimas 3 horas em 625 t/h.
-O principal ponto de atenção é a frente F17 que está em processo de mudança para área de reforma e deve liberar somente às 18:00. A frente F18 está com baixo rendimento devido à cana acamada e com impureza vegetal de 18%.
-A indisponibilidade de colhedoras está em 12% entre 10:00 e 13:00, dentro da meta, porém a F10 está com déficit de 90 toneladas devido ao seu raio maior, pois está colhendo a 28 km da usina.
-Conforme apresentado no gráfico acima, mantendo a moagem em 600 t/h com entrada de 625 t/h, o pátio deve se manter entre 12 e 14 conjuntos até às 19:00, sem risco imediato de redução.
-Entretanto, com a troca de turno do transporte das 19:00, existe histórico de queda de 22% na chegada entre 20:00 e 21:30. Caso essa queda se confirme, o pátio poderá chegar a 9 conjuntos até às 22:00. Dessa forma, recomendamos manter 600 t/h e avaliar aumento para 700 t/h somente após 22:30 quando alinhar o ciclo dos caminhões e a F17 liberar.
-Alinhamento já realizado com Cotur e Supervisor Gilberto.
-`;
-
-function montarPrompt(dados, calc, unidade){
-  const comentarios=textoSeguro(dados.comentarios,8000)||'';
-  const temObs = comentarios && comentarios.trim().length > 5;
-  const projTxt=calc.projecaoEstoque.map(r=>`${r.horaFormatada}: ENTRADA ${r.potencial.toFixed(0)} t/h / SAÍDA ${r.moagem.toFixed(0)} t/h | Saldo ${r.saldoToneladas>=0?'+':''}${r.saldoToneladas.toFixed(0)}t | Pátio ${Math.max(0,Math.round(r.estoqueProjetado))} conj`).join('\n');
-  const histTxt=calc.historico.map(r=>`${horaFmt(r.hora)}: Entrada ${r.potencial.toFixed(0)} / Saída ${r.moagem.toFixed(0)}`).join('\n');
-  const pAtioMenorInt = Math.max(0, Math.round(calc.risco.menorEstoque));
-  const pAtioAtualInt = Math.round(calc.estoque.atual);
-  const projecaoZerou = calc.risco.menorEstoque <= 0;
-
-  return `
-VOCE E ANALISTA SENIOR COA CTT - TEREOS. SIGA EXATAMENTE ESSE PROMPT, SEM INTERPRETAR, SEM INVENTAR, SEM SUAVIZAR. SE NAO ESTIVER NA REGRA, NAO FACA.
-
-Dados de entrada:
-Unidade: ${unidade.nome} (${unidade.sigla}) - Nominal ${unidade.nominal} t/h
-Hora Atual: ${horaFmt(calc.horaAtual)}
-Moagem Formalizada (APENAS INFORMATIVO DE ALINHAMENTO): ${calc.moagemAtual} t/h
-Moagem REAL MEDIA das ultimas 3h (TELA POTENCIAL - ESSA E A MOAGEM QUE MANDA): ${calc.medias.historicoMoagem.toFixed(0)} t/h
-Patio Atual: ${pAtioAtualInt} conj (variacao ${Math.round(calc.estoque.variacao)} conj)
-Media REAL de ENTRADA das ultimas 3h (TELA POTENCIAL - ESSA E A ENTRADA QUE MANDA): ${calc.medias.historicoPotencial.toFixed(0)} t/h
-Saldo historico REAL: entrada ${calc.medias.historicoPotencial.toFixed(0)} - moagem real ${calc.medias.historicoMoagem.toFixed(0)} = ${(calc.medias.historicoPotencial - calc.medias.historicoMoagem).toFixed(0)} t/h
-Futuro POTENCIAL estimado proximas 3h (NAO É GARANTIA, E PROJECAO): ${calc.potencialFuturo.media.toFixed(0)} t/h - Saldo futuro vs formalizada: ${calc.potencialFuturo.saldoFuturo.toFixed(0)} t/h
-Menor patio projetado: ${pAtioMenorInt} conj as ${horaFmt(calc.risco.horaMenorEstoque)} ${projecaoZerou ? '(PROJECAO ZEROU = PARADA DA UNIDADE)' : ''}
-Zona de risco interna (NUNCA CITE O NUMERO): ${unidade.gatilho} conj
-
-PROJECAO FUTURA (PATlO NUNCA NEGATIVO - SE CHEGAR A ZERO E PARADA):
-${projTxt}
-
-HISTORICO RECENTE REAL - CONSIDERE APENAS ULTIMAS 3 A 6H DA TELA POTENCIAL, IGNORE TUDO >7H:
-${histTxt}
-
-OBSERVACAO REAL DO CAMPO - UNICA FONTE DE CAUSA. REGRA DE OURO: CITE APENAS O QUE ESTIVER ESCRITO AQUI. SE NAO TIVER MANUTENCAO, NAO FALE MANUTENCAO. SE NAO TIVER FRENTE, NAO FALE FRENTE. SE VAZIO, NAO INVENTE MOTIVO:
-${temObs ? comentarios : 'Sem observacao adicional. Analise apenas numeros.'}
-
-=== REGRAS INEGOCIAVEIS - SE QUEBRAR, O COMUNICADO ESTA ERRADO ===
-
-1. TAMANHO: OBRIGATORIO 1200 a 1800 caracteres. Menos que isso esta errado.
-
-2. ESTRUTURA FIXA 5 PARAGRAFOS + TITULO - COPIE A ORDEM:
-
-LINHA 1 - TITULO: *Comunicado ${unidade.sigla}*
-
-PARAGRAFO 1 - REGRA TRAVADA: Comece EXATAMENTE com "De momento, a moagem da unidade está formalizada em ${calc.moagemAtual} t/h, com um pátio contabilizando ${pAtioAtualInt} conjuntos carregados. Enquanto, a média de entrada das ultimas 3 horas esta em ${calc.medias.historicoPotencial.toFixed(0)} t/h e a moagem em ${calc.medias.historicoMoagem.toFixed(0)} t/h"
-ATENCAO: Nesse paragrafo 1, a moagem formalizada é APENAS um informativo de alinhamento. Quem MANDA para analisar o passado é a moagem MEDIA REAL ${calc.medias.historicoMoagem.toFixed(0)} e entrada MEDIA REAL ${calc.medias.historicoPotencial.toFixed(0)} da TELA POTENCIAL. Não faça raciocínio de perda/ganho aqui. Se moagem formalizada for 0, comece com "No momento, a moagem da unidade esta parada..."
-
-PARAGRAFO 2 - CAUSA REAL: Comece com "O principal motivo da baixa entrega é" OU "O principal ponto de atenção da unidade é". TRAVADO: Você só pode citar o que esta na OBSERVAÇÃO REAL DO CAMPO. Se tem "F329 em mudança" cite F329. Se tem "16% colhedora" cite 16% colhedora. Se observação vazia, use apenas "variação na entrega entre as frentes" sem inventar nada. NUNCA escreva "como não tem manutenção na observação". Segunda frase so com "Além da..." se tiver SEGUNDA causa escrita na observação.
-
-PARAGRAFO 3 - PROJEÇÃO FUTURA COM GRÁFICO: Comece com "Conforme apresentado no gráfico acima,". Aqui você usa o FUTURO POTENCIAL. Texto obrigatório: "com o potencial de aproximadamente ${calc.potencialFuturo.media.toFixed(0)} t/h vs moagem de ${calc.moagemAtual} t/h, o pátio tende a chegar a ${pAtioMenorInt} conjuntos até às ${horaFmt(calc.risco.horaMenorEstoque)}". REGRA DO ZERO: patio nunca negativo. Se projeção chegar a 0 = parada da unidade. Recomendação de redução tem que vir ANTES de zerar. Ex: "existe risco de redução para 650 t/h entre 18:00 e 19:00" ou "risco de parada entre 18:00 e 19:00, caso cenário permaneça". Depois solução: "Dessa forma, o ideal é ajustarmos a moagem para X t/h entre HH:00 e HH:00" e "Conforme as frentes entrarem em ciclo ${temObs ? '(se citado na observação, cite manutenção retornando)' : ''}, poderemos avaliar retorno para nominal de ${unidade.nominal} t/h por volta das HH:00". Se tiver chuva/solo umido na observacao, NAO prometa nominal.
-ATENCAO: Nesse paragrafo 1, não cite a moagem formalizada como a moagem atual de jeito nenhum presta a atenção nisso, considere somente a média para o cálculo. Quem MANDA para analisar o passado é a moagem MEDIA REAL ${calc.medias.historicoMoagem.toFixed(0)} e entrada MEDIA REAL ${calc.medias.historicoPotencial.toFixed(0)} da TELA POTENCIAL. Não erre nisso, a moagem atual vai ser a mesma citada no primeiro parágrafo.
-
-PARAGRAFO 4 - SOLUÇÃO INVERSA DA OBSERVAÇÃO: Se baixa entrega -> "solicitamos melhora no rendimento das frentes". Se manutenção -> "estamos constantemente em contato com a manutenção da unidade para alinharmos a melhor estratégia de liberação". Se mudança -> "estamos alinhando o ciclo da frente o mais rapido possível quando finalizar mudança". Se solo umido/chuva -> "estamos constantemente olhando as oportunidades". Se tudo -> comente um pouco de cada. Só use o que esta na observação.
-
-PARAGRAFO 5 - FECHAMENTO FIXO: "Seguimos acompanhando o cenário hora a hora junto a supervisão da unidade e reforçando o alinhamento com a indústria."
-
-3. NUMEROS: Patio sempre inteiro, nunca negativo. Zero = parada.
-
-4. VOCABULARIO PERMITIDO: frente, frentes, estoque, patio, conjuntos carregados, moagem, entrada, saida, potencial, mudanca, indisponibilidade mecanica, colhedora, transbordo, caminhao, troca de turno, quebra de ciclo, deficit, cota, risco, reducao, aumento, nominal, grafico acima, supervisao, industria, CTT, Cotur.
-
-5. VOCABULARIO PROIBIDO: segurança operacional, giro, planta, período, represamento, plenamente, sustentação, gradual,  fluxo de recebimento, fabril,  gatilho, frentes de corte, cessamento, h1, h2, h3, precipitacao pluviometrica, regime, escoamento, escoar, volumetria, materia-prima, residual, throughput, lastro, otimizacao, sinergia, premissa, mitigar, performance, suprimento de cana, encharcado, historica, generalizadas.
-
-6. ZONA DE RISCO: Nunca cite o numero ${unidade.gatilho}. Se patio projetado < 14 diga "entra na zona de risco". Se >20 nao mencione.
-
-7. COERÊNCIA TOTAL: Paragrafo 1 fala passado REAL, paragrafo 3 fala futuro POTENCIAL. Deixe claro que proximas horas é análise em cima do POTENCIAL, não garantia. Não pode falar que perde pátio e depois falar que vai subir sem motivo.
-
-8. JANELA: Analise ultimas 3 a 6h + estoque + futuro 3h. Ignore >7h.
-
-9. REGRA DE OURO DA MOAGEM: 
-- Se entrada média REAL < moagem media REAL e patio na zona de risco = SUGIRA REDUÇÃO.
-- Se moagem média REAL > formalizada e fora da zona de risco = SUGIRA AJUSTE PARA FORMALIZADA para evitar redução futura.
-- Se potencial futuro > moagem média REAL e estoque projetar melhora = RECOMENDE AUMENTO de 50 a 100 t/h ate bater no potencial, sem citar "50 a 100" no texto, apenas sugira o número, pontuando escrito o horário de cada aumento e quantas toneladas recomendadas.
-- Se já esta na nominal, recomende moer acima se potencial permitir.
-- Se estiver moendo acima e cenário não estiver legal, já recomende ajustar para nominal antes de precisar reduzir moagem ou chegar em nível crítico.
-- Seja um pouco ousado, quando der é claro: sugira janelas restritas de aumento/redução com hora exata (ex: entre 18:00 e 19:00), não espere estoque subir muito estoque, sem prejudicar o cenário, se não tiver jeito, sugira o que for melhor com base em toda a análise.
-
-10. CALIBRE: Considere peso estimado das ultimas 03 horas no raciocinio mas não cite déficit no texto. Análise não pode projetar ruindade quando cenário vai melhorar.
-EXEMPLOS SÓ PARA PALAVREADO:
-${EXEMPLOS_TODOS}
-
-INSTRUCAO FINAL: Coerente, sem inventar, sem falar que não tem observação. Cite só o que tem na observação. Se projeção zerar, recomende redução antes. Retorne APENAS comunicado.
-`;
-}
-
-app.get('/', (req,res)=> res.sendFile(path.join(__dirname,'index.html')));
-app.get('/api/health', (req,res)=> res.json({ok:true, gemini:!!GEMINI_API_KEY}));
-app.post('/api/plano-voo', async (req,res)=>{
-  try{
-    const dados=req.body||{};
-    if(!Array.isArray(dados.potencial)||!dados.potencial.length) return res.status(400).json({error:'Cole a tela de Análise de Potencial - tabela Hora a Hora Transporte'});
-    if(dados.estoque?.atual==null||dados.estoque.atual==='') return res.status(400).json({error:'Informe estoque atual'});
-    if(dados.moagemAtual==null||dados.moagemAtual==='') return res.status(400).json({error:'Informe moagem atual (0 se parada)'});
-    const unidade=identificarUnidade(dados.tabelaOriginal||'');
-    const calculos=calcularCenario(dados, unidade);
-    const prompt=montarPrompt(dados, calculos, unidade);
-    console.log(`[PLANO-VOO COMPLEXO] ${unidade.sigla} Moagem:${calculos.moagemAtual} Pátio:${dados.estoque.atual} Fut:${calculos.potencialFuturo.media.toFixed(0)} Deficit:${(calculos.medias.historicoPotencial - calculos.moagemAtual).toFixed(0)}`);
-    const resultado=await chamarIA(prompt);
-    return res.json({ok:true, texto:resultado.texto, comunicado:resultado.texto, unidade, calculos, modelo:resultado.modelo, usinaParada:calculos.usinaParada});
-  }catch(e){ console.error('[ERRO]', e.message); return res.status(500).json({error:e.message}); }
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'index.html'));
 });
-app.listen(PORT,'0.0.0.0',()=>{ console.log(`PLANO DE VOO CTT - ANALISE COMPLEXA ATIVA - PORTA ${PORT}`); });
+
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    engine: 'ANALISE DETERMINISTICA',
+    unidade: Object.keys(CONFIG_UNIDADES),
+    tonPorConjunto: TON_POR_CONJ,
+    horizonteProjecao: HORIZONTE_PROJECAO
+  });
+});
+
+
+// ======================================================
+// FUNÇÕES BÁSICAS
+// ======================================================
+
+function textoSeguro(valor, limite = 15000) {
+  if (valor === null || valor === undefined) return '';
+
+  return String(valor)
+    .trim()
+    .slice(0, limite);
+}
+
+
+function normalizarTexto(texto) {
+  return String(texto || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .trim();
+}
+
+
+function numeroBR(valor) {
+  if (valor === null || valor === undefined || valor === '') {
+    return null;
+  }
+
+  if (typeof valor === 'number') {
+    return Number.isFinite(valor) ? valor : null;
+  }
+
+  let texto = String(valor)
+    .trim()
+    .replace(/\s/g, '')
+    .replace(/[^\d,.-]/g, '');
+
+  if (!texto || /^[-.,]+$/.test(texto)) {
+    return null;
+  }
+
+  const ultimoPonto = texto.lastIndexOf('.');
+  const ultimaVirgula = texto.lastIndexOf(',');
+
+  if (ultimoPonto >= 0 && ultimaVirgula >= 0) {
+
+    if (ultimaVirgula > ultimoPonto) {
+      texto = texto
+        .replace(/\./g, '')
+        .replace(',', '.');
+    } else {
+      texto = texto.replace(/,/g, '');
+    }
+
+  } else if (ultimaVirgula >= 0) {
+
+    texto = texto
+      .replace(/\./g, '')
+      .replace(',', '.');
+
+  } else if (ultimoPonto >= 0) {
+
+    if (/^-?\d{1,3}(\.\d{3})+$/.test(texto)) {
+      texto = texto.replace(/\./g, '');
+    }
+  }
+
+  const numero = Number(texto);
+
+  return Number.isFinite(numero) ? numero : null;
+}
+
+
+function horaNumero(valor) {
+  if (valor === null || valor === undefined || valor === '') {
+    return null;
+  }
+
+  const texto = String(valor).trim();
+
+  const horario = texto.match(
+    /(?:^|\D)([01]?\d|2[0-3])[:h]([0-5]\d)(?:\D|$)/i
+  );
+
+  if (horario) {
+    return Number(horario[1]);
+  }
+
+  const horaSimples = texto.match(
+    /^\s*([01]?\d|2[0-3])\s*(?:h)?\s*$/i
+  );
+
+  if (horaSimples) {
+    return Number(horaSimples[1]);
+  }
+
+  return null;
+}
+
+
+function horaFormatada(hora) {
+  if (hora === null || hora === undefined) {
+    return '--:--';
+  }
+
+  const numero = Number(hora);
+
+  if (!Number.isFinite(numero)) {
+    return '--:--';
+  }
+
+  return `${String(numero).padStart(2, '0')}:00`;
+}
+
+
+function horaAtualSaoPaulo() {
+  const partes = new Intl.DateTimeFormat('pt-BR', {
+    timeZone: TIME_ZONE,
+    hour: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(new Date());
+
+  const parte = partes.find(p => p.type === 'hour');
+
+  return parte ? Number(parte.value) : new Date().getHours();
+}
+
+
+function horaRelativa(hora, horaAtual) {
+  let diferenca = (hora - horaAtual + 24) % 24;
+
+  if (diferenca > 12) {
+    diferenca -= 24;
+  }
+
+  return diferenca;
+}
+
+
+function media(valores) {
+  const validos = valores.filter(v =>
+    typeof v === 'number' && Number.isFinite(v)
+  );
+
+  if (!validos.length) return 0;
+
+  return validos.reduce((total, valor) => total + valor, 0)
+    / validos.length;
+}
+
+
+function arredondarInteiro(valor) {
+  return Math.round(Number(valor) || 0);
+}
+
+
+function arredondarParaBaixo50(valor) {
+  if (!Number.isFinite(valor)) return 0;
+
+  return Math.floor(valor / INTERVALO_AJUSTE)
+    * INTERVALO_AJUSTE;
+}
+
+
+function normalizarObservacao(valor) {
+  return textoSeguro(valor, 5000)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+
+// ======================================================
+// IDENTIFICAÇÃO DA UNIDADE
+// ======================================================
+
+function identificarUnidade(texto) {
+  const nome = normalizarTexto(texto);
+
+  if (!nome) {
+    throw new Error(
+      'Não foi possível identificar a unidade. Informe a unidade ou sua sigla.'
+    );
+  }
+
+  if (
+    nome.includes('UIM') ||
+    nome.includes('MANDU')
+  ) {
+    return {
+      chave: 'MANDU',
+      ...CONFIG_UNIDADES['MANDU']
+    };
+  }
+
+  if (
+    nome.includes('UICA') ||
+    nome.includes('CRUZ ALTA')
+  ) {
+    return {
+      chave: 'CRUZ ALTA',
+      ...CONFIG_UNIDADES['CRUZ ALTA']
+    };
+  }
+
+  if (
+    nome.includes('UISJ') ||
+    nome.includes('SAO JOSE')
+  ) {
+    return {
+      chave: 'SAO JOSE',
+      ...CONFIG_UNIDADES['SAO JOSE']
+    };
+  }
+
+  if (
+    nome.includes('UIV') ||
+    nome.includes('VERTENTE')
+  ) {
+    return {
+      chave: 'VERTENTE',
+      ...CONFIG_UNIDADES['VERTENTE']
+    };
+  }
+
+  if (
+    nome.includes('UIT') ||
+    nome.includes('TANABI')
+  ) {
+    return {
+      chave: 'TANABI',
+      ...CONFIG_UNIDADES['TANABI']
+    };
+  }
+
+  throw new Error(
+    'Unidade não identificada. Confira se o nome ou a sigla estão corretos.'
+  );
+}
+
+
+// ======================================================
+// NORMALIZAÇÃO DOS DADOS DA TELA POTENCIAL
+// ======================================================
+
+function normalizarPotencial(lista) {
+  if (!Array.isArray(lista)) {
+    return [];
+  }
+
+  return lista.map((item, indice) => {
+
+    const hora = horaNumero(
+      item.hora ?? item.horaNumero
+    );
+
+    const potencial = numeroBR(
+      item.potencial ?? item.entrada
+    );
+
+    const moagem = numeroBR(
+      item.moagem ?? item.saida
+    );
+
+    if (
+      hora === null ||
+      potencial === null ||
+      potencial < 0
+    ) {
+      return null;
+    }
+
+    return {
+      hora,
+      potencial,
+      moagem,
+      indice
+    };
+
+  }).filter(Boolean);
+}
+
+
+// ======================================================
+// EXTRAÇÃO DO HISTÓRICO REAL
+// ======================================================
+
+function obterHistoricoReal(lista, horaAtual) {
+
+  const registros = lista.map(item => ({
+    ...item,
+    relativo: horaRelativa(item.hora, horaAtual)
+  }));
+
+  const historicoPorHora = new Map();
+
+  registros.forEach(item => {
+
+    const estaNoPassado =
+      item.relativo <= 0 &&
+      item.relativo >= -HORAS_HISTORICO;
+
+    const possuiMoagemReal =
+      item.moagem !== null &&
+      item.moagem !== undefined;
+
+    if (!estaNoPassado || !possuiMoagemReal) {
+      return;
+    }
+
+    // Se houver repetição do horário, prevalece
+    // o último registro recebido da tela.
+
+    historicoPorHora.set(item.relativo, item);
+  });
+
+  const historico = Array.from(historicoPorHora.values())
+    .sort((a, b) => b.relativo - a.relativo)
+    .slice(0, 3)
+    .sort((a, b) => a.relativo - b.relativo);
+
+  if (historico.length < 3) {
+    throw new Error(
+      'A análise exige três horas históricas válidas, com entrada e saída preenchidas. Confira a hora atual e a tabela de potencial.'
+    );
+  }
+
+  return historico;
+}
+
+
+// ======================================================
+// EXTRAÇÃO DO POTENCIAL FUTURO
+// ======================================================
+
+function obterPotencialFuturo(lista, dados, horaAtual) {
+
+  const potenciais = dados.potencialFuturo || {};
+
+  const registrosPorHora = new Map();
+
+  lista.forEach(item => {
+
+    const relativo = horaRelativa(
+      item.hora,
+      horaAtual
+    );
+
+    if (
+      relativo >= 1 &&
+      relativo <= HORIZONTE_PROJECAO
+    ) {
+      registrosPorHora.set(relativo, item);
+    }
+  });
+
+  const futuro = [];
+
+  for (
+    let indice = 1;
+    indice <= HORIZONTE_PROJECAO;
+    indice++
+  ) {
+
+    const chave = `h${indice}`;
+
+    const valorInformado = potenciais[chave];
+
+    let valor = null;
+
+    if (
+      valorInformado !== null &&
+      valorInformado !== undefined &&
+      String(valorInformado).trim() !== ''
+    ) {
+
+      valor = numeroBR(valorInformado);
+
+      if (valor === null || valor < 0) {
+        throw new Error(
+          `O potencial futuro ${chave.toUpperCase()} possui um valor inválido.`
+        );
+      }
+    }
+
+    if (valor === null) {
+
+      const registro = registrosPorHora.get(indice);
+
+      if (registro) {
+        valor = registro.potencial;
+      }
+    }
+
+    // Não inventar valores para horas ausentes.
+    // A projeção termina no último horário disponível.
+
+    if (valor === null) {
+      break;
+    }
+
+    futuro.push({
+      hora: (horaAtual + indice) % 24,
+      horaFormatada: horaFormatada(
+        (horaAtual + indice) % 24
+      ),
+      potencial: valor,
+      intervalo: indice
+    });
+  }
+
+  if (!futuro.length) {
+    throw new Error(
+      'Não há potencial futuro disponível. Informe H1, H2 e H3 ou preencha as próximas horas na tabela de potencial.'
+    );
+  }
+
+  return futuro;
+}
+
+
+// ======================================================
+// PROJEÇÃO DO PÁTIO
+// ======================================================
+
+function projetarEstoque(
+  estoqueAtual,
+  futuro,
+  moagemAtual,
+  unidade,
+  horaAtual
+) {
+
+  let estoque = estoqueAtual;
+
+  let unidadeParada = moagemAtual === 0;
+
+  let horaParadaProjetada = null;
+
+  let menorEstoque = estoqueAtual;
+  let maiorEstoque = estoqueAtual;
+
+  let horaMenorEstoque = horaAtual;
+
+  let primeiraHoraRisco = null;
+
+  let horaVoltaIdeal = null;
+  let estoqueNaVolta = null;
+
+  const metaRetorno = unidade.gatilho + 10;
+
+  if (
+    unidadeParada &&
+    estoque >= metaRetorno
+  ) {
+    horaVoltaIdeal = horaAtual;
+    estoqueNaVolta = estoque;
+  }
+
+  const projecao = [];
+
+  for (const linha of futuro) {
+
+    const moagemProjetada = unidadeParada
+      ? 0
+      : moagemAtual;
+
+    const saldoToneladas =
+      linha.potencial - moagemProjetada;
+
+    const variacaoEstoque =
+      saldoToneladas / TON_POR_CONJ;
+
+    let proximoEstoque =
+      estoque + variacaoEstoque;
+
+    // Uma unidade em operação não pode manter
+    // estoque negativo. Ao zerar, ocorre a parada.
+
+    if (
+      !unidadeParada &&
+      proximoEstoque <= 0
+    ) {
+
+      proximoEstoque = 0;
+
+      unidadeParada = true;
+
+      horaParadaProjetada = linha.hora;
+    }
+
+    estoque = Math.max(0, proximoEstoque);
+
+    if (estoque < menorEstoque) {
+
+      menorEstoque = estoque;
+
+      horaMenorEstoque = linha.hora;
+    }
+
+    if (estoque > maiorEstoque) {
+      maiorEstoque = estoque;
+    }
+
+    if (
+      !primeiraHoraRisco &&
+      !unidadeParada &&
+      estoque < unidade.gatilho
+    ) {
+      primeiraHoraRisco = linha.hora;
+    }
+
+    if (
+      moagemAtual === 0 &&
+      horaVoltaIdeal === null &&
+      estoque >= metaRetorno
+    ) {
+      horaVoltaIdeal = linha.hora;
+      estoqueNaVolta = estoque;
+    }
+
+    projecao.push({
+      hora: linha.hora,
+      horaFormatada: linha.horaFormatada,
+
+      potencial: linha.potencial,
+
+      moagem: moagemProjetada,
+
+      saldoToneladas,
+
+      variacaoEstoque,
+
+      estoqueProjetado: estoque,
+
+      estoqueInteiro: Math.max(
+        0,
+        arredondarInteiro(estoque)
+      ),
+
+      unidadeParada
+    });
+  }
+
+  return {
+    projecao,
+
+    menorEstoque,
+    maiorEstoque,
+
+    horaMenorEstoque,
+
+    primeiraHoraRisco,
+
+    horaParadaProjetada,
+
+    horaVoltaIdeal,
+
+    estoqueNaVolta,
+
+    metaRetorno,
+
+    paradaProjetada:
+      horaParadaProjetada !== null,
+
+    zonaRisco:
+      menorEstoque < unidade.gatilho
+  };
+}
+
+
+// ======================================================
+// CÁLCULO DA MAIOR MOAGEM COMPATÍVEL COM O ESTOQUE
+// ======================================================
+
+function calcularMoagemSegura(
+  estoqueAtual,
+  futuro,
+  unidade
+) {
+
+  let somaPotencial = 0;
+
+  let maiorMoagemSegura = Infinity;
+
+  for (let i = 0; i < futuro.length; i++) {
+
+    somaPotencial += futuro[i].potencial;
+
+    const horas = i + 1;
+
+    const estoqueDisponivelToneladas =
+      (estoqueAtual - unidade.gatilho)
+      * TON_POR_CONJ;
+
+    const moagemPermitida =
+      (
+        estoqueDisponivelToneladas +
+        somaPotencial
+      ) / horas;
+
+    maiorMoagemSegura = Math.min(
+      maiorMoagemSegura,
+      moagemPermitida
+    );
+  }
+
+  return maiorMoagemSegura;
+}
+
+
+// ======================================================
+// ANÁLISE MATEMÁTICA DO CENÁRIO
+// ======================================================
+
+function calcularCenario(dados, unidade) {
+
+  const estoqueDados = dados.estoque || {};
+
+  const estoqueAtual = numeroBR(
+    estoqueDados.atual
+  );
+
+  const moagemAtual = numeroBR(
+    dados.moagemAtual
+  );
+
+  if (
+    estoqueAtual === null ||
+    estoqueAtual < 0
+  ) {
+    throw new Error(
+      'Informe um estoque atual válido e não negativo.'
+    );
+  }
+
+  if (
+    moagemAtual === null ||
+    moagemAtual < 0
+  ) {
+    throw new Error(
+      'Informe uma moagem formalizada válida. Utilize zero quando a unidade estiver parada.'
+    );
+  }
+
+  const horaInformada =
+    dados.horaAtual !== null &&
+    dados.horaAtual !== undefined &&
+    String(dados.horaAtual).trim() !== '';
+
+  const horaAtual = horaInformada
+    ? horaNumero(dados.horaAtual)
+    : horaAtualSaoPaulo();
+
+  if (horaAtual === null) {
+    throw new Error(
+      'Hora atual inválida. Utilize o formato HH:00.'
+    );
+  }
+
+  const potencial = normalizarPotencial(
+    dados.potencial
+  );
+
+  if (potencial.length < 3) {
+    throw new Error(
+      'A tabela precisa conter pelo menos três registros válidos de potencial.'
+    );
+  }
+
+  // Histórico real: somente as três últimas horas
+  // disponíveis com entrada e saída preenchidas.
+
+  const historico = obterHistoricoReal(
+    potencial,
+    horaAtual
+  );
+
+  // Futuro: H1, H2 e H3 ou próximas horas da tela.
+
+  const futuro = obterPotencialFuturo(
+    potencial,
+    dados,
+    horaAtual
+  );
+
+  const mediaHistPot = media(
+    historico.map(r => r.potencial)
+  );
+
+  const mediaHistMoag = media(
+    historico.map(r => r.moagem)
+  );
+
+  const mediaFuturoPot = media(
+    futuro.map(r => r.potencial)
+  );
+
+  const saldoHistorico =
+    mediaHistPot - mediaHistMoag;
+
+  const saldoFuturo =
+    mediaFuturoPot - moagemAtual;
+
+  const estoqueH3 = numeroBR(
+    estoqueDados.h3
+  );
+
+  const estoqueH2 = numeroBR(
+    estoqueDados.h2
+  );
+
+  const estoqueH1 = numeroBR(
+    estoqueDados.h1
+  );
+
+  const projetado = projetarEstoque(
+    estoqueAtual,
+    futuro,
+    moagemAtual,
+    unidade,
+    horaAtual
+  );
+
+  const maiorMoagemSegura = calcularMoagemSegura(
+    estoqueAtual,
+    futuro,
+    unidade
+  );
+
+  return {
+
+    unidade,
+
+    horaAtual,
+
+    horaAtualFormatada: horaFormatada(
+      horaAtual
+    ),
+
+    moagemAtual,
+
+    usinaParada: moagemAtual === 0,
+
+    estoque: {
+      atual: estoqueAtual,
+
+      h1: estoqueH1,
+      h2: estoqueH2,
+      h3: estoqueH3,
+
+      variacao: estoqueH3 !== null
+        ? estoqueAtual - estoqueH3
+        : null
+    },
+
+    medias: {
+      historicoPotencial: mediaHistPot,
+
+      historicoMoagem: mediaHistMoag,
+
+      saldoHistorico
+    },
+
+    potencialFuturo: {
+      media: mediaFuturoPot,
+
+      saldoFuturo,
+
+      quantidadeHoras: futuro.length,
+
+      h1: futuro[0]?.potencial ?? null,
+
+      h2: futuro[1]?.potencial ?? null,
+
+      h3: futuro[2]?.potencial ?? null,
+
+      temFuturo: true
+    },
+
+    historico,
+
+    futuro,
+
+    projecaoEstoque: projetado.projecao,
+
+    risco: {
+      menorEstoque: projetado.menorEstoque,
+
+      maiorEstoque: projetado.maiorEstoque,
+
+      horaMenorEstoque:
+        projetado.horaMenorEstoque,
+
+      primeiraHoraRisco:
+        projetado.primeiraHoraRisco,
+
+      zonaRisco:
+        projetado.zonaRisco,
+
+      paradaProjetada:
+        projetado.paradaProjetada,
+
+      horaParadaProjetada:
+        projetado.horaParadaProjetada
+    },
+
+    retorno: {
+      horaVoltaIdeal:
+        projetado.horaVoltaIdeal,
+
+      estoqueNaVolta:
+        projetado.estoqueNaVolta,
+
+      metaRetorno:
+        projetado.metaRetorno
+    },
+
+    maiorMoagemSegura
+  };
+}
+
+
+// ======================================================
+// DECISÃO OPERACIONAL
+// ======================================================
+
+function calcularRecomendacao(calc) {
+
+  const unidade = calc.unidade;
+
+  const moagemAtual = calc.moagemAtual;
+
+  const estoqueAtual = calc.estoque.atual;
+
+  const mediaFutura =
+    calc.potencialFuturo.media;
+
+  const mediaHistoricaMoagem =
+    calc.medias.historicoMoagem;
+
+  const inicio = calc.futuro[0].horaFormatada;
+
+  const fim = calc.futuro[
+    calc.futuro.length - 1
+  ].horaFormatada;
+
+  const estoqueFinal = calc.projecaoEstoque[
+    calc.projecaoEstoque.length - 1
+  ].estoqueProjetado;
+
+
+  // ----------------------------------------------------
+  // UNIDADE JÁ PARADA
+  // ----------------------------------------------------
+
+  if (calc.usinaParada) {
+
+    const horaRetorno =
+      calc.retorno.horaVoltaIdeal;
+
+    if (
+      horaRetorno !== null &&
+      mediaFutura >= unidade.min
+    ) {
+
+      return {
+        tipo: 'RETOMADA',
+
+        moagemRecomendada: unidade.min,
+
+        horaInicio: horaFormatada(horaRetorno),
+
+        horaFim: fim,
+
+        justificativa:
+          'O estoque projetado alcança a condição estabelecida para avaliação da retomada.'
+      };
+    }
+
+    return {
+      tipo: 'AGUARDAR',
+
+      moagemRecomendada: 0,
+
+      horaInicio: inicio,
+
+      horaFim: fim,
+
+      justificativa:
+        'O estoque projetado ainda não alcança a condição definida para indicar a retomada dentro do horizonte analisado.'
+    };
+  }
+
+
+  // ----------------------------------------------------
+  // VERIFICAÇÃO DE QUEDA E RISCO DE ESTOQUE
+  // ----------------------------------------------------
+
+  const projecao = calc.projecaoEstoque;
+
+  let estoqueAnterior = estoqueAtual;
+
+  let existeQueda = false;
+
+  let existeRiscoFuturo = false;
+
+  for (const linha of projecao) {
+
+    if (
+      linha.estoqueProjetado <
+      estoqueAnterior - 0.01
+    ) {
+      existeQueda = true;
+    }
+
+    if (
+      linha.estoqueProjetado <
+      unidade.gatilho
+    ) {
+      existeRiscoFuturo = true;
+    }
+
+    estoqueAnterior = linha.estoqueProjetado;
+  }
+
+  const riscoParada =
+    calc.risco.paradaProjetada;
+
+  const precisaReduzir =
+    (existeRiscoFuturo && existeQueda) ||
+    riscoParada;
+
+
+  // ----------------------------------------------------
+  // RECOMENDAÇÃO DE REDUÇÃO
+  // ----------------------------------------------------
+
+  if (precisaReduzir) {
+
+    const moagemSegura =
+      arredondarParaBaixo50(
+        calc.maiorMoagemSegura
+      );
+
+    const alvo = Math.max(
+      unidade.min,
+      moagemSegura
+    );
+
+    if (alvo < moagemAtual) {
+
+      const riscoMesmoNaMinima =
+        moagemSegura < unidade.min;
+
+      return {
+        tipo: 'REDUZIR',
+
+        moagemRecomendada: alvo,
+
+        horaInicio: inicio,
+
+        horaFim: fim,
+
+        riscoMesmoNaMinima,
+
+        justificativa: riscoMesmoNaMinima
+          ? 'Mesmo com a moagem na mínima operacional, a projeção indica possibilidade de atingir a zona de risco.'
+          : 'A redução é necessária para preservar o estoque dentro do horizonte projetado.'
+      };
+    }
+
+    if (moagemAtual > unidade.min) {
+
+      return {
+        tipo: 'REDUZIR',
+
+        moagemRecomendada: unidade.min,
+
+        horaInicio: inicio,
+
+        horaFim: fim,
+
+        riscoMesmoNaMinima: true,
+
+        justificativa:
+          'A recomendação é utilizar a mínima operacional, embora o cenário ainda apresente risco de redução do estoque.'
+      };
+    }
+
+    return {
+      tipo: 'MANTER_MINIMA_COM_RISCO',
+
+      moagemRecomendada: unidade.min,
+
+      horaInicio: inicio,
+
+      horaFim: fim,
+
+      riscoMesmoNaMinima: true,
+
+      justificativa:
+        'A unidade já está na mínima operacional e a projeção ainda indica risco de estoque.'
+    };
+  }
+
+
+  // ----------------------------------------------------
+  // RECOMENDAÇÃO DE AUMENTO
+  // ----------------------------------------------------
+
+  const potencialAcimaDaMoagem =
+    mediaFutura > moagemAtual + 25 &&
+    mediaFutura > mediaHistoricaMoagem + 25;
+
+  const estoqueEmRecuperacao =
+    estoqueFinal > estoqueAtual + 0.1;
+
+  if (
+    potencialAcimaDaMoagem &&
+    estoqueEmRecuperacao
+  ) {
+
+    const potencialArredondado =
+      arredondarParaBaixo50(mediaFutura);
+
+    let alvo;
+
+    // Quando já está na nominal, o potencial pode
+    // justificar moagem acima da capacidade nominal
+    // cadastrada, desde que o estoque permita.
+
+    if (
+      moagemAtual >= unidade.nominal
+    ) {
+
+      alvo = potencialArredondado;
+
+    } else {
+
+      alvo = Math.min(
+        potencialArredondado,
+        moagemAtual + 100
+      );
+    }
+
+    const limiteSeguro =
+      arredondarParaBaixo50(
+        calc.maiorMoagemSegura
+      );
+
+    alvo = Math.min(
+      alvo,
+      limiteSeguro
+    );
+
+    if (alvo > moagemAtual) {
+
+      return {
+        tipo: 'AUMENTAR',
+
+        moagemRecomendada: alvo,
+
+        horaInicio: inicio,
+
+        horaFim: fim,
+
+        justificativa:
+          'O potencial futuro supera a moagem atual e a projeção indica recuperação do estoque.'
+      };
+    }
+  }
+
+
+  // ----------------------------------------------------
+  // MANUTENÇÃO DA MOAGEM
+  // ----------------------------------------------------
+
+  return {
+    tipo: 'MANTER',
+
+    moagemRecomendada: moagemAtual,
+
+    horaInicio: inicio,
+
+    horaFim: fim,
+
+    justificativa:
+      'O cenário projetado não apresenta condição suficiente para justificar aumento ou redução imediata da moagem.'
+  };
+}
+
+
+// ======================================================
+// IDENTIFICAÇÃO DAS CAUSAS DA OBSERVAÇÃO
+// ======================================================
+
+function identificarCausas(observacao) {
+
+  const texto = normalizarTexto(observacao);
+
+  return {
+    manutencao:
+      /MANUTEN|QUEBR|INDISPONIBILIDADE|EQUIPAMENTO PARADO|MAQUINA PARADA/.test(texto),
+
+    mudanca:
+      /MUDANCA|MUDAN|FINALIZACAO DE AREA|FINALIZANDO A AREA/.test(texto),
+
+    chuvaSolo:
+      /CHUVA|SOLO UMIDO|UMIDADE DO SOLO|SOLO MOLHADO/.test(texto),
+
+    transporte:
+      /CAMINHAO|CAMINHOES|TRANSPORTE|TROCA DE TURNO|CICLO|MALHADOR|CARRETA/.test(texto),
+
+    rendimento:
+      /BAIXA ENTREGA|BAIXO RENDIMENTO|BAIXA PRODUTIVIDADE|DEFICIT|DEFICIT DE ENTREGA|COTA PROJETADA|IMPUREZA|CANA DEITADA|CANA ACAMADA|CANA BISADA/.test(texto)
+  };
+}
+
+
+// ======================================================
+// TEXTO DA RECOMENDAÇÃO
+// ======================================================
+
+function montarTextoRecomendacao(calc, recomendacao) {
+
+  const unidade = calc.unidade;
+
+  const moagem = recomendacao.moagemRecomendada;
+
+  const inicio = recomendacao.horaInicio;
+
+  const fim = recomendacao.horaFim;
+
+  const temMaisDeUmaHora =
+    calc.futuro.length > 1;
+
+
+  if (recomendacao.tipo === 'RETOMADA') {
+
+    return (
+      `Diante desse cenário, temos condição de avaliar a retomada da moagem com a mínima operacional de ${unidade.min} t/h a partir das ${inicio}, conforme a evolução do estoque e a disponibilidade de entrega.`
+    );
+  }
+
+
+  if (recomendacao.tipo === 'AGUARDAR') {
+
+    return (
+      `Dessa forma, recomendamos manter a unidade parada neste momento, acompanhando a evolução da entrada de cana e reavaliando a retomada somente quando o estoque atingir a condição necessária.`
+    );
+  }
+
+
+  if (recomendacao.tipo === 'REDUZIR') {
+
+    let texto =
+      `Dessa forma, recomendamos ajustar a moagem para ${moagem} t/h a partir das ${inicio}`;
+
+    if (temMaisDeUmaHora) {
+      texto += `, mantendo esse patamar até às ${fim}`;
+    }
+
+    texto += ', com reavaliação da entrega e do estoque a cada hora.';
+
+    if (recomendacao.riscoMesmoNaMinima) {
+
+      texto +=
+        ` Mesmo com esse ajuste, será necessário acompanhar de perto o cenário, pois a projeção ainda indica risco de redução do estoque.`;
+    }
+
+    return texto;
+  }
+
+
+  if (
+    recomendacao.tipo ===
+    'MANTER_MINIMA_COM_RISCO'
+  ) {
+
+    return (
+      `Diante desse cenário, recomendamos manter a moagem na mínima operacional de ${unidade.min} t/h, acompanhando a entrega e o estoque hora a hora, pois mesmo nessa condição ainda existe risco de redução do pátio.`
+    );
+  }
+
+
+  if (recomendacao.tipo === 'AUMENTAR') {
+
+    let texto =
+      `Dessa forma, temos condição favorável para elevar a moagem para ${moagem} t/h a partir das ${inicio}`;
+
+    if (temMaisDeUmaHora) {
+      texto += `, com nova avaliação após às ${fim}`;
+    }
+
+    texto +=
+      ', aproveitando o potencial de entrega estimado e mantendo o acompanhamento do pátio.';
+
+    return texto;
+  }
+
+
+  return (
+    `Diante desse cenário, recomendamos manter a moagem em ${moagem} t/h durante a projeção, acompanhando a evolução da entrada e reavaliando novos ajustes conforme o comportamento do estoque e do potencial das frentes.`
+  );
+}
+
+
+// ======================================================
+// MONTAGEM DO PARÁGRAFO DE PROJEÇÃO
+// ======================================================
+
+function montarParagrafoProjecao(calc, recomendacao) {
+
+  const unidade = calc.unidade;
+
+  const potencial = arredondarInteiro(
+    calc.potencialFuturo.media
+  );
+
+  const moagem = arredondarInteiro(
+    calc.moagemAtual
+  );
+
+  const estoqueMenor = Math.max(
+    0,
+    arredondarInteiro(
+      calc.risco.menorEstoque
+    )
+  );
+
+  const estoqueFinal = Math.max(
+    0,
+    arredondarInteiro(
+      calc.projecaoEstoque[
+        calc.projecaoEstoque.length - 1
+      ].estoqueProjetado
+    )
+  );
+
+  const horaMenor = horaFormatada(
+    calc.risco.horaMenorEstoque
+  );
+
+  const horaFinal = calc.futuro[
+    calc.futuro.length - 1
+  ].horaFormatada;
+
+  const paradaProjetada =
+    calc.risco.paradaProjetada;
+
+
+  let texto =
+    `Conforme apresentado no gráfico acima, considerando o potencial estimado de aproximadamente ${potencial} t/h nas próximas ${calc.potencialFuturo.quantidadeHoras} horas, frente à moagem formalizada de ${moagem} t/h, a projeção indica que o pátio `;
+
+
+  // Unidade já parada.
+
+  if (calc.usinaParada) {
+
+    texto +=
+      `tende a evoluir de ${arredondarInteiro(calc.estoque.atual)} para aproximadamente ${estoqueFinal} conjuntos até às ${horaFinal}.`;
+
+    if (calc.retorno.horaVoltaIdeal !== null) {
+
+      texto +=
+        ` O estoque poderá atingir a condição para avaliação da retomada às ${horaFormatada(calc.retorno.horaVoltaIdeal)}, considerando a entrada estimada das próximas horas.`;
+
+    } else {
+
+      texto +=
+        ` Entretanto, dentro do horizonte projetado, ainda não há estoque suficiente para indicar com segurança a janela de retomada.`;
+    }
+
+    texto += ' ';
+
+    texto += montarTextoRecomendacao(
+      calc,
+      recomendacao
+    );
+
+    return texto;
+  }
+
+
+  // Existe risco de parada.
+
+  if (paradaProjetada) {
+
+    const horaParada = horaFormatada(
+      calc.risco.horaParadaProjetada
+    );
+
+    texto +=
+      `tende a zerar às ${horaParada}, indicando risco de parada da unidade caso a moagem permaneça no patamar atual.`;
+
+    texto += ' ';
+
+    texto += montarTextoRecomendacao(
+      calc,
+      recomendacao
+    );
+
+    return texto;
+  }
+
+
+  // Cenário de risco de estoque.
+
+  if (calc.risco.zonaRisco) {
+
+    texto +=
+      `pode chegar a aproximadamente ${estoqueMenor} conjuntos às ${horaMenor}, entrando na zona de risco da unidade.`;
+
+    texto += ' ';
+
+    texto += montarTextoRecomendacao(
+      calc,
+      recomendacao
+    );
+
+    return texto;
+  }
+
+
+  // Estoque atual abaixo do limite, mas com recuperação.
+
+  if (
+    calc.estoque.atual < unidade.gatilho &&
+    estoqueFinal > calc.estoque.atual
+  ) {
+
+    texto +=
+      `apresenta recuperação durante o horizonte analisado, evoluindo de ${arredondarInteiro(calc.estoque.atual)} para aproximadamente ${estoqueFinal} conjuntos até às ${horaFinal}.`;
+
+    texto += ' ';
+
+    texto += montarTextoRecomendacao(
+      calc,
+      recomendacao
+    );
+
+    return texto;
+  }
+
+
+  // Cenário sem risco imediato.
+
+  texto +=
+    `deve se manter entre aproximadamente ${estoqueMenor} e ${arredondarInteiro(calc.risco.maiorEstoque)} conjuntos, encerrando a projeção com ${estoqueFinal} conjuntos até às ${horaFinal}, sem indicação de risco imediato de parada.`;
+
+  texto += ' ';
+
+  texto += montarTextoRecomendacao(
+    calc,
+    recomendacao
+  );
+
+  return texto;
+}
+
+
+// ======================================================
+// MONTAGEM DO PARÁGRAFO DE CAUSA
+// ======================================================
+
+function montarParagrafoCausa(observacao) {
+
+  const obs = normalizarObservacao(observacao);
+
+  if (!obs || obs.length < 3) {
+
+    return (
+      'O principal ponto de atenção da unidade está relacionado à variação na entrega entre as frentes, conforme indicado pelos números da análise.'
+    );
+  }
+
+  const obsFormatada = obs.replace(/[.!?]+$/, '');
+
+  return (
+    `O principal ponto de atenção da unidade está relacionado às ocorrências registradas em campo: ${obsFormatada}.`
+  );
+}
+
+
+// ======================================================
+// MONTAGEM DO PARÁGRAFO DE AÇÃO OPERACIONAL
+// ======================================================
+
+function montarParagrafoAcao(observacao) {
+
+  const obs = normalizarObservacao(observacao);
+
+  if (!obs) {
+
+    return (
+      'Seguimos acompanhando o rendimento das frentes e reforçando o alinhamento com a supervisão da unidade para buscar a melhor condição de entrega.'
+    );
+  }
+
+  const causas = identificarCausas(obs);
+
+  const acoes = [];
+
+  if (causas.manutencao) {
+
+    acoes.push(
+      'Estamos constantemente em contato com a manutenção da unidade para acompanhar a liberação dos equipamentos citados e alinhar a melhor estratégia de recuperação do potencial.'
+    );
+  }
+
+  if (causas.mudanca) {
+
+    acoes.push(
+      'Também estamos alinhando o ciclo das frentes após a conclusão das mudanças, buscando recuperar o potencial de entrega o mais rápido possível.'
+    );
+  }
+
+  if (causas.chuvaSolo) {
+
+    acoes.push(
+      'Estamos acompanhando as condições das áreas e as oportunidades de retomada, conforme a evolução da chuva e as avaliações de solo.'
+    );
+  }
+
+  if (causas.transporte) {
+
+    acoes.push(
+      'Reforçamos o alinhamento com o CTT para normalizar o ciclo dos caminhões e melhorar a chegada de cana na unidade.'
+    );
+  }
+
+  if (causas.rendimento) {
+
+    acoes.push(
+      'Solicitamos melhora no rendimento das frentes, buscando recuperar o potencial de entrega e reduzir o impacto na moagem.'
+    );
+  }
+
+  if (!acoes.length) {
+
+    acoes.push(
+      'Estamos acompanhando o ponto informado junto à supervisão da unidade e alinhando as ações necessárias para melhorar a entrega.'
+    );
+  }
+
+  return acoes.join(' ');
+}
+
+
+// ======================================================
+// COMUNICADO FINAL
+// ======================================================
+
+function montarComunicado(dados, calc) {
+
+  const unidade = calc.unidade;
+
+  const observacao = normalizarObservacao(
+    dados.comentarios
+  );
+
+  const recomendacao = calcularRecomendacao(calc);
+
+
+  // ----------------------------------------------------
+  // PARÁGRAFO 1 - SITUAÇÃO ATUAL E HISTÓRICO REAL
+  // ----------------------------------------------------
+
+  let paragrafo1 = '';
+
+  if (calc.usinaParada) {
+
+    paragrafo1 =
+      `No momento, a moagem da unidade está parada, com pátio contabilizando ${arredondarInteiro(calc.estoque.atual)} conjuntos carregados. A média real de entrada das últimas 3 horas está em ${arredondarInteiro(calc.medias.historicoPotencial)} t/h, enquanto a moagem real média do mesmo intervalo foi de ${arredondarInteiro(calc.medias.historicoMoagem)} t/h.`;
+
+  } else {
+
+    paragrafo1 =
+      `De momento, a moagem da unidade está formalizada em ${arredondarInteiro(calc.moagemAtual)} t/h, com um pátio contabilizando ${arredondarInteiro(calc.estoque.atual)} conjuntos carregados. A média real de entrada das últimas 3 horas está em ${arredondarInteiro(calc.medias.historicoPotencial)} t/h, enquanto a moagem real média foi de ${arredondarInteiro(calc.medias.historicoMoagem)} t/h.`;
+  }
+
+
+  // ----------------------------------------------------
+  // PARÁGRAFO 2 - CAUSAS REAIS INFORMADAS
+  // ----------------------------------------------------
+
+  const paragrafo2 = montarParagrafoCausa(
+    observacao
+  );
+
+
+  // ----------------------------------------------------
+  // PARÁGRAFO 3 - PROJEÇÃO E DECISÃO DE MOAGEM
+  // ----------------------------------------------------
+
+  const paragrafo3 = montarParagrafoProjecao(
+    calc,
+    recomendacao
+  );
+
+
+  // ----------------------------------------------------
+  // PARÁGRAFO 4 - AÇÃO OPERACIONAL
+  // ----------------------------------------------------
+
+  const paragrafo4 = montarParagrafoAcao(
+    observacao
+  );
+
+
+  // ----------------------------------------------------
+  // PARÁGRAFO 5 - FECHAMENTO FIXO
+  // ----------------------------------------------------
+
+  const paragrafo5 =
+    'Seguimos acompanhando o cenário hora a hora junto à supervisão da unidade e reforçando o alinhamento com a indústria.';
+
+
+  // ----------------------------------------------------
+  // RESULTADO
+  // ----------------------------------------------------
+
+  const comunicado = [
+    `*Comunicado ${unidade.sigla}*`,
+
+    paragrafo1,
+
+    paragrafo2,
+
+    paragrafo3,
+
+    paragrafo4,
+
+    paragrafo5
+
+  ].join('\n\n');
+
+  return {
+    texto: comunicado,
+    recomendacao
+  };
+}
+
+
+// ======================================================
+// ENDPOINT PRINCIPAL
+// ======================================================
+
+app.post('/api/plano-voo', async (req, res) => {
+
+  try {
+
+    const dados = req.body || {};
+
+
+    // --------------------------------------------------
+    // VALIDAÇÃO DOS DADOS RECEBIDOS
+    // --------------------------------------------------
+
+    if (
+      !Array.isArray(dados.potencial) ||
+      !dados.potencial.length
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Cole a tela de Análise de Potencial - tabela Hora a Hora Transporte.'
+      });
+    }
+
+
+    if (
+      dados.estoque?.atual === null ||
+      dados.estoque?.atual === undefined ||
+      String(dados.estoque.atual).trim() === ''
+    ) {
+
+      return res.status(400).json({
+        error: 'Informe o estoque atual.'
+      });
+    }
+
+
+    if (
+      dados.moagemAtual === null ||
+      dados.moagemAtual === undefined ||
+      String(dados.moagemAtual).trim() === ''
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Informe a moagem formalizada atual. Utilize zero se a unidade estiver parada.'
+      });
+    }
+
+
+    // --------------------------------------------------
+    // IDENTIFICAÇÃO DA UNIDADE
+    // --------------------------------------------------
+
+    const textoUnidade =
+      dados.tabelaOriginal ||
+      dados.unidade ||
+      dados.sigla ||
+      '';
+
+    const unidade = identificarUnidade(
+      textoUnidade
+    );
+
+
+    // --------------------------------------------------
+    // CÁLCULO
+    // --------------------------------------------------
+
+    const calculos = calcularCenario(
+      dados,
+      unidade
+    );
+
+
+    // --------------------------------------------------
+    // ANÁLISE OPERACIONAL
+    // --------------------------------------------------
+
+    const resultado = montarComunicado(
+      dados,
+      calculos
+    );
+
+
+    // --------------------------------------------------
+    // LOG
+    // --------------------------------------------------
+
+    console.log(
+      [
+        '[PLANO DE VOO]',
+        unidade.sigla,
+        `Hora: ${calculos.horaAtualFormatada}`,
+        `Moagem formalizada: ${calculos.moagemAtual}`,
+        `Entrada real: ${calculos.medias.historicoPotencial.toFixed(0)}`,
+        `Saída real: ${calculos.medias.historicoMoagem.toFixed(0)}`,
+        `Potencial futuro: ${calculos.potencialFuturo.media.toFixed(0)}`,
+        `Pátio atual: ${calculos.estoque.atual}`,
+        `Pátio mínimo: ${calculos.risco.menorEstoque.toFixed(2)}`,
+        `Recomendação: ${resultado.recomendacao.tipo}`,
+        `Moagem recomendada: ${resultado.recomendacao.moagemRecomendada}`
+      ].join(' | ')
+    );
+
+
+    // --------------------------------------------------
+    // RESPOSTA
+    // --------------------------------------------------
+
+    return res.json({
+
+      ok: true,
+
+      texto: resultado.texto,
+
+      comunicado: resultado.texto,
+
+      unidade,
+
+      calculos,
+
+      recomendacao: resultado.recomendacao,
+
+      motor: 'ANALISE DETERMINISTICA',
+
+      usinaParada: calculos.usinaParada
+
+    });
+
+  } catch (erro) {
+
+    console.error(
+      '[ERRO PLANO DE VOO]',
+      erro.message
+    );
+
+    return res.status(400).json({
+      ok: false,
+      error: erro.message
+    });
+  }
+});
+
+
+// ======================================================
+// INICIALIZAÇÃO
+// ======================================================
+
+app.listen(PORT, '0.0.0.0', () => {
+
+  console.log(
+    `PLANO DE VOO CTT - ANALISE OPERACIONAL ATIVA - PORTA ${PORT}`
+  );
+
+});
