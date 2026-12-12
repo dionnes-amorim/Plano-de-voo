@@ -829,6 +829,7 @@ INSTRUÇÃO PRINCIPAL DA IA
 ==========================================================
 */
 
+const EXEMPLOS_TODOS = ``;
 const SYSTEM_INSTRUCTION = `
 Você é um ANALISTA SÊNIOR DE OPERAÇÕES COA/CTT
 da Tereos, especializado em análise de moagem,
